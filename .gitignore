@@ -1,0 +1,9 @@
+# Notas e dados locais (ficam fora do repositório)
+sessions/
+.obsidian/
+HOME.md
+
+# Python
+__pycache__/
+*.pyc
+*.tmp
