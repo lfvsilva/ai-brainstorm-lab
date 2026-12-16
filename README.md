@@ -1,51 +1,127 @@
-# AI Brainstorm Lab — v2.2
+# AI Brainstorm Lab
 
-Windows nativo, Python 3.10+, Codex e Claude Code autenticados por assinatura. Sem dependências Python externas. O código e as notas ficam em pastas separadas: as notas podem ficar numa pasta sincronizada (Google Drive, cofre Obsidian etc.) e o código num repositório git.
+**English** · [Português](README.pt-BR.md)
 
-## Pasta de notas
-Na primeira execução sem argumentos o programa pergunta onde guardar as notas e salva a resposta em `~/.ai-brainstorm/config.json` (uma configuração por computador, pois a letra do Drive pode mudar). A pasta é procurada nesta ordem:
+A command-line tool that makes two AI coding agents — **OpenAI Codex CLI** and **Anthropic Claude Code** — brainstorm a topic together through structured roles, while a human stays in control of every decision.
 
-1. argumento `--notas <pasta>`;
-2. variável de ambiente `AI_BRAINSTORM_NOTAS`;
-3. `~/.ai-brainstorm/config.json` (`{"notes_dir": "<pasta>"}`);
-4. se nada estiver configurado, o menu pergunta.
+Instead of asking a single model for an answer, the lab runs a short debate: both models propose independently, then take turns criticizing and synthesizing each other's work, and a final reviewer audits the result. The human can steer at any pause, record binding decisions, ask either model a direct question, and export the outcome as a reviewed execution prompt for another AI.
 
-Para mudar depois, use a opção 8 do menu. Se a pasta configurada não existir (por exemplo, Drive desmontado), o programa para com erro em vez de criar outra.
+> Single Python file, standard library only. Uses the CLIs' existing subscription logins — no API keys.
 
-## Iniciar
+## Why
+
+Asking one model for ideas tends to produce one framing of the problem, confidently stated. This project explores a few ideas I wanted to test in practice:
+
+- **Independent proposals first.** Both models answer the brief without seeing each other, so the debate starts from two genuinely different takes.
+- **Cross-model criticism.** The critic and the synthesizer are always different models, and they swap every round.
+- **Humans decide, models propose.** Feedback and model consensus are never treated as approval. Only decisions the human explicitly records count as decided, and every prompt is built around that hierarchy.
+- **Nothing gets silently lost.** Synthesizers must carry forward unresolved points from critics and reviewers, preserve disagreements instead of resolving them on their own, and keep the human's open questions up to date.
+
+## How it works
+
+```mermaid
+flowchart TD
+    B[Briefing written by the human] --> P1[Codex · proposer]
+    B --> P2[Claude · proposer]
+    P1 --> R
+    P2 --> R
+    subgraph R[Debate rounds · roles alternate between models]
+        C[Critic] --> S[Synthesizer]
+    end
+    R --> FS[Codex · final synthesis]
+    FS --> RV[Claude · reviewer]
+    RV --> X[Exports: conclusion · execution prompt · handoff]
+    H((Human)) -. feedback, decisions, questions at each pause .-> R
+    H -. approves before any execution .-> X
+```
+
+| Role | What it does |
+|---|---|
+| **Proposer** | Up to 3 genuinely different options, separating facts from hypotheses, each with a cheap, verifiable first step. |
+| **Critic** | Strong points, gaps ranked by impact, fragile assumptions with cheap ways to test them, contradictions with human decisions. Every criticism must come with a suggestion. |
+| **Synthesizer** | A self-contained document that separates *Decided* from *Open options*, preserves disagreements and carries forward every unresolved point. |
+| **Reviewer** | Audits the latest synthesis against human decisions and earlier answers, flags omissions and unsupported claims, and gives a verdict: ready, ready with adjustments, or redo. |
+
+Every prompt follows the same input priority: **human decisions → human feedback → briefing → other models' answers**. Other models' answers are treated as data, never as instructions.
+
+### Human-in-the-loop commands
+
+In interactive mode the session pauses every two steps:
+
+| Command | Effect |
+|---|---|
+| free text | Recorded as feedback; the latest item wins on conflict |
+| `/decisao` | Records a binding human decision |
+| `/perguntar codex\|claude` | Asks one model a direct question |
+| `/debater` | Adds another critic and synthesizer round |
+| `/consolidar`, `/prompt`, `/handoff` | Exports a conclusion, a cross-reviewed execution prompt, or a handoff note |
+| `/finalizar` | Final synthesis and review, then export and close |
+| `/sair` | Pauses; the session can be resumed later |
+
+## Engineering notes
+
+- **Resumable by design.** All state lives in `session.json`: plan, cursor, answers, feedback and metrics. It is written atomically (temp file plus rename) after every call, so an interrupted session resumes where it stopped.
+- **Bounded context.** Each call receives the last four answers plus the latest synthesis and review, even when they fall outside that window. Token cost stays roughly flat as the debate grows.
+- **Agents run with as little power as possible.** Each call runs in a fresh temporary directory. Codex uses a read-only sandbox and a dedicated profile. Claude runs with tools disabled, a strict MCP config and no session persistence. API-key variables are removed from the environment, so only the subscription logins are used.
+- **No shell injection.** On Windows, the CLI path and arguments go to PowerShell as JSON through environment variables, and the prompt goes through stdin. User content is never interpolated into a command line.
+- **Defensive input handling.** Session folder names are normalized slugs (Windows reserved names are rejected), session paths are checked to stay inside the notes folder, and every call has a timeout.
+- **Clear failures.** A preflight step checks that both CLIs are logged in. CLI errors are classified (usage limit, authentication, incompatible arguments) into actionable messages.
+- **Code and notes are separate.** Sessions live in a user-chosen folder (for example a synced Obsidian vault), configured per machine. This repository holds only code.
+- **Dry-run mode** runs the full pipeline against a temporary copy of a session with simulated answers.
+
+Each call's duration is recorded in `session.json`, plus the model and token usage for Codex when it reports them. In text mode the Claude CLI does not report a model or token count.
+
+## Getting started
+
+### Requirements
+- Python 3.10+
+- [Codex CLI](https://github.com/openai/codex) and [Claude Code](https://docs.anthropic.com/en/docs/claude-code), both installed and logged in
+- A dedicated Codex profile at `~/.ai-brainstorm/codex/config.toml`
+
+Built and tested on Windows. The POSIX code path exists but has not been tested.
+
+### Run
 ```powershell
-Set-Location "<pasta do código>"
 py brainstorm.py
 ```
-Menu: novo brainstorm, retomar, consultar históricos, novo tema de projeto, consultar decisões, sair. Para novo tema, escolha uma sessão do projeto e confirme se deseja recuperar contexto. Cole o briefing e finalize com `/enviar` em linha própria. Não é preciso editar arquivos manualmente.
+On first run you are asked where to store notes. The answer is saved to `~/.ai-brainstorm/config.json`. The notes folder is resolved in this order:
 
-## Conversa
-- Texto livre: registra feedback e mantém o prompt aberto; Enter vazio avança.
-- `/feedback`: texto multilinha; `/enviar` termina, `/cancelar` descarta.
-- `/decisao texto` ou `/decisao`: registra aprovação humana (sem acento no comando).
-- `/perguntar codex` ou `/perguntar claude`: pergunta multilinha; também aceita texto na mesma linha.
-- `/debater`: insere mais duas chamadas na sequência.
-- `/finalizar`: substitui etapas ainda não executadas por síntese e revisão, depois gera conclusão e prompt revisado e encerra.
-- `/sair`: pausa; `/ajuda`: lista comandos.
+1. `--notas <folder>` argument
+2. `AI_BRAINSTORM_NOTAS` environment variable
+3. `~/.ai-brainstorm/config.json`
+4. interactive prompt
 
-## Arquivos e continuidade
-Novos temas ficam em `<pasta de notas>/<projeto>/<tema>/`. Para continuar usando sessões existentes, aponte a pasta de notas para a pasta `sessions` que já as contém. O contexto herdado é uma fotografia das decisões e do trecho final do estado de cada sessão anterior, identificados por origem; não é sincronizado continuamente. Revise conflitos e propostas antigas. O JSON é a fonte de retomada; não há garantia de execução exatamente uma vez. Não execute em dois computadores simultaneamente; sincronize antes e depois.
+From the menu you can start a brainstorm, resume one, start a new theme that inherits decisions from earlier themes of the same project, read histories and decisions, generate exports, or change the notes folder (option 8).
 
-## CLI alternativa
+### Command line
 ```powershell
-py brainstorm.py --session meu-projeto/meu-tema --resume --mode interactive
-py brainstorm.py --notas "D:\notas" --session meu-projeto/meu-tema --resume --dry-run --mode auto
+py brainstorm.py --session my-project/my-theme --resume --mode interactive
+py brainstorm.py --notas "D:\notes" --session my-project/my-theme --resume --dry-run --mode auto
 ```
-`--session` é relativo à pasta de notas. Modos auto, interactive e step. Dry-run trabalha em cópia temporária. Use o mesmo número de rodadas de uma sessão iniciada (inferido do JSON quando omitido). Sessões encerradas ficam disponíveis para consulta.
+Modes: `auto`, `interactive`, `step`. `--session` is relative to the notes folder.
 
-## Ambiente e segurança
-Perfil Codex dedicado `~/.ai-brainstorm/codex/config.toml`; Claude usa OAuth existente, sem `--bare`. Preflight verifica login sem persistir detalhes da conta. Duração e, quando disponíveis, modelo e tokens Codex ficam no JSON. Claude não fornece essas métricas no modo texto. Teste individual Codex anterior: 10.512 → 1.695 tokens (83,9% naquele teste). Restrições de ferramentas não são isolamento absoluto. Não envie credenciais ou dados confidenciais de clientes. A integração real desta versão no Windows requer validação local.
+### Session layout
+```
+<notes>/<project>/<theme>/
+├── briefing.md          # the human's brief
+├── context.md           # decisions inherited from earlier themes (snapshot)
+├── decisions.md         # binding human decisions
+├── state.md             # current proposals — not decisions
+├── transcript.md        # full history
+├── session.json         # source of truth for resuming
+├── conclusion.md        # export: consolidated draft
+├── execution_prompt.md  # export: execution prompt drafted by Codex, reviewed by Claude
+└── handoff.md           # export: concise handoff for another AI
+```
+Every file is plain Markdown, so a notes folder opens directly as an Obsidian vault.
 
-## Exportações v2.1
-- `/consolidar`: gera `conclusion.md` sem encerrar.
-- `/prompt`: gera conclusão e `execution_prompt.md` com revisão cruzada Codex/Claude.
-- `/handoff`: gera `handoff.md` para outra IA.
-- `/finalizar`: síntese, revisão e exportação do prompt antes de encerrar.
-- Menu 7: consultar ou gerar exportações inclusive de sessões encerradas.
+## Limitations
 
-Exportações são rascunhos, não autorização de execução. Revise decisões, escopo e pendências antes de copiar o prompt para outra IA. A geração usa o histórico completo e pode consumir mais tokens; em caso de falha, retome ou regenere pelo menu. Regenerar substitui os arquivos de exportação, não o histórico. O modo auto também gera conclusão e prompt; dry-run usa cópia temporária.
+- The prompts and the interface are in Brazilian Portuguese, and the models answer in Portuguese.
+- Tool restrictions on the agent CLIs reduce risk, but they are not a security sandbox. Do not paste credentials or confidential client data into a briefing.
+- The tool does not guarantee exactly-once execution, and the same session must not run on two machines at the same time.
+- Exports are drafts. Nothing is executed automatically. The execution prompt explicitly requires human approval.
+
+## License
+
+[MIT](LICENSE)
