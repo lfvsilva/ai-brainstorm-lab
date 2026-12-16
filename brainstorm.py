@@ -7,19 +7,32 @@ CONFIG = Path.home()/'.ai-brainstorm'/'config.json'
 NOTES = None  # pasta das notas; definida por setup_notes()
 
 def write(p, value):
-    t = p.with_suffix(p.suffix+'.tmp')
-    t.write_text(value, encoding='utf-8'); t.replace(p)
+    stream = tempfile.NamedTemporaryFile(
+        mode='w', encoding='utf-8', dir=p.parent, suffix='.tmp', delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(value)
+        temporary.replace(p)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 def configured_notes(cli=None):
     """Prioridade: --notas > variável AI_BRAINSTORM_NOTAS > config.json."""
     if cli: return Path(cli).expanduser().resolve(), '--notas'
     env = os.environ.get('AI_BRAINSTORM_NOTAS')
     if env: return Path(env).expanduser().resolve(), 'AI_BRAINSTORM_NOTAS'
-    if CONFIG.is_file():
-        try: value = json.loads(CONFIG.read_text(encoding='utf-8')).get('notes_dir')
-        except ValueError: value = None
-        if value: return Path(value).expanduser().resolve(), str(CONFIG)
-    return None, None
+    try:
+        data = json.loads(CONFIG.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Não foi possível ler a configuração em {CONFIG}: {error}') from error
+    value = data.get('notes_dir') if isinstance(data, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'Configuração inválida em {CONFIG}: notes_dir deve ser um caminho em texto.')
+    return Path(value).expanduser().resolve(), str(CONFIG)
 
 def ask_notes():
     print('Informe a pasta onde as notas (sessões) serão guardadas.')
@@ -27,27 +40,37 @@ def ask_notes():
     if not raw: return None
     d = Path(raw).expanduser().resolve()
     if d == ROOT or ROOT in d.parents:
-        print('Aviso: a pasta fica dentro da pasta do código; mantenha-a no .gitignore.')
+        print('Aviso: a pasta fica dentro da pasta do código. '
+              'Prefira uma pasta externa ou inclua este caminho no .gitignore antes de publicar.')
+    if d.exists() and not d.is_dir():
+        raise ValueError(f'O caminho aponta para um arquivo: {d}')
     if not d.is_dir():
         if input(f'{d} não existe. Criar? [s/N]: ').strip().lower() != 's': return None
         d.mkdir(parents=True)
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     write(CONFIG, json.dumps({'notes_dir': str(d)}, ensure_ascii=False, indent=2))
     print('Configuração salva em', CONFIG)
+    if os.environ.get('AI_BRAINSTORM_NOTAS'):
+        print('A pasta foi alterada para este menu. Na próxima execução, '
+              'AI_BRAINSTORM_NOTAS volta a prevalecer se estiver definida.')
     return d
 
 def setup_notes(cli=None, interactive=False):
     global NOTES
-    d, source = configured_notes(cli)
+    try:
+        d, source = configured_notes(cli)
+        if d is None and interactive:
+            d = ask_notes()
+    except (ValueError, OSError, RuntimeError) as error:
+        raise SystemExit(f'{error}\nCorrija ou remova {CONFIG}, ou ajuste '
+                         'AI_BRAINSTORM_NOTAS para escolher outra pasta.') from None
     if d is None:
-        if not interactive:
-            raise SystemExit('Pasta de notas não configurada: use --notas, defina AI_BRAINSTORM_NOTAS '
-                             'ou rode "py brainstorm.py" sem argumentos para configurar.')
-        d = ask_notes()
-        if d is None: raise SystemExit('Pasta de notas não configurada.')
-    elif not d.is_dir():
+        raise SystemExit('Pasta de notas não configurada: use --notas, defina AI_BRAINSTORM_NOTAS '
+                         'ou rode "py brainstorm.py" sem argumentos para configurar.')
+    if not d.is_dir():
         raise SystemExit(f'Pasta de notas não encontrada: {d} (origem: {source}). '
-                         'Verifique se o Drive está montado ou corrija a configuração.')
+                         f'Verifique se o Drive está montado. Para trocar de pasta, '
+                         f'ajuste AI_BRAINSTORM_NOTAS ou corrija ou remova {CONFIG}.')
     NOTES = d
     return d
 
@@ -130,8 +153,16 @@ def feedback_text(items):
             + '\n'.join(f'F{n}. {t}' for n,t in enumerate(items,1)))
 
 
+def within_notes(folder):
+    resolved = folder.resolve()
+    return resolved != NOTES and resolved.is_relative_to(NOTES)
+
+
 def sessions():
-    return sorted(p.parent for p in NOTES.rglob('session.json'))
+    return sorted(p.parent for p in NOTES.rglob('session.json')
+                  if not any(part.startswith('.brainstorm-new-')
+                             for part in p.relative_to(NOTES).parts)
+                  and within_notes(p.parent))
 
 def slug(s):
     import unicodedata
@@ -159,21 +190,33 @@ def project_of(p): return p.relative_to(NOTES).parts[0]
 
 def create_session(project,theme,brief,inherit=False):
     base=NOTES/slug(project); folder=base/slug(theme)
-    prior=[p for p in sessions() if project_of(p)==base.name]
+    if not within_notes(folder):
+        raise ValueError('O tema deve ficar dentro da pasta de notas')
     if folder.exists(): raise ValueError('Tema já existe; retome pelo menu')
-    folder.mkdir(parents=True,exist_ok=False)
     inherited=[]
     if inherit:
-        for p in prior:
-            d=(p/'decisions.md').read_text(encoding='utf-8')
-            st=(p/'state.md').read_text(encoding='utf-8')
-            inherited.append(f'## {p.relative_to(NOTES).as_posix()}\nDecisões anteriores:\n{d}\nPropostas anteriores (não aprovadas):\n{st[-6000:]}')
-    write(folder/'briefing.md',f'# {theme}\n\n{brief}\n')
-    write(folder/'context.md','# Contexto anterior — verificar conflitos\n\n'+'\n\n'.join(inherited))
-    write(folder/'decisions.md','# Decisões humanas\n')
-    write(folder/'state.md','# Estado atual\n')
-    write(folder/'transcript.md','# Histórico\n')
-    write(folder/'session.json',json.dumps({'cursor':0,'answers':[],'feedback':[],'metrics':[],'theme':theme},ensure_ascii=False,indent=2))
+        for prior in sessions():
+            if project_of(prior) != base.name:
+                continue
+            source = prior.relative_to(NOTES).as_posix()
+            try:
+                decisions = (prior/'decisions.md').read_text(encoding='utf-8')
+                state = (prior/'state.md').read_text(encoding='utf-8')
+            except (OSError, UnicodeError) as error:
+                raise ValueError(f'Não foi possível herdar o contexto de {source}: {error}') from error
+            inherited.append(f'## {source}\nDecisões anteriores:\n{decisions}\n'
+                             f'Propostas anteriores (não aprovadas):\n{state[-6000:]}')
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base, prefix='.brainstorm-new-') as temporary:
+        staging = Path(temporary)/'session'
+        staging.mkdir()
+        write(staging/'briefing.md',f'# {theme}\n\n{brief}\n')
+        write(staging/'context.md','# Contexto anterior — verificar conflitos\n\n'+'\n\n'.join(inherited))
+        write(staging/'decisions.md','# Decisões humanas\n')
+        write(staging/'state.md','# Estado atual\n')
+        write(staging/'transcript.md','# Histórico\n')
+        write(staging/'session.json',json.dumps({'cursor':0,'answers':[],'feedback':[],'metrics':[],'theme':theme},ensure_ascii=False,indent=2))
+        staging.rename(folder)
     return folder
 
 def export_artifacts(folder, s, dry=False, kind='all'):
@@ -199,11 +242,14 @@ def export_artifacts(folder, s, dry=False, kind='all'):
         result=generate('codex','Gere handoff conciso: objetivo, decisões aprovadas, estado, consensos, divergências, hipóteses, pendências e próximo passo.',source)
         write(folder/'handoff.md','# Handoff — revisar antes de reutilizar\n\n'+result+'\n'); return
     conclusion=generate('codex','Consolide fatos, decisões aprovadas, propostas, divergências, riscos e próximos passos. Não confunda consenso com aprovação.',source)
-    write(folder/'conclusion.md','# Conclusão — rascunho\n\n'+conclusion+'\n')
-    if kind=='conclusion': return
+    conclusion_text = '# Conclusão — rascunho\n\n'+conclusion+'\n'
+    if kind=='conclusion':
+        write(folder/'conclusion.md', conclusion_text)
+        return
     draft=generate('codex','Crie prompt autônomo de execução com contexto, objetivo, decisões aprovadas, escopo, plano, entregáveis, critérios de aceitação, restrições, pendências e validação/checkpoint. Se não houver autorização, limite a execução a preparação e peça aprovação antes de alterações.',source+'\nCONCLUSÃO:\n'+conclusion)
     revised=generate('claude','Revise criticamente o prompt candidato contra as fontes. Devolva somente o prompt integral corrigido, sem comentários externos. Preserve decisões explícitas e marque propostas não aprovadas como pendências. Exija autorização humana antes de execução.',source+'\nPROMPT CANDIDATO:\n'+draft)
     write(folder/'execution_prompt.md','# Prompt de execução — rascunho para aprovação humana\n\n'+revised+'\n')
+    write(folder/'conclusion.md', conclusion_text)
     print('Prompt salvo. Revise e autorize separadamente; nenhuma execução automática.')
 
 def menu():
@@ -212,9 +258,9 @@ def menu():
         print(f'\nAI BRAINSTORM LAB v2.2 — notas em {NOTES}\n1. Novo brainstorm\n2. Retomar brainstorm\n3. Consultar históricos\n4. Novo tema de projeto\n5. Consultar decisões\n6. Sair\n7. Consultar ou gerar exportações\n8. Alterar pasta de notas')
         choice=input('Escolha: ').strip()
         if choice in ('6',''): return
-        if choice=='8':
-            NOTES=ask_notes() or NOTES; continue
         try:
+            if choice=='8':
+                NOTES=ask_notes() or NOTES; continue
             if choice in ('1','4'):
                 if choice=='4':
                     old=select(sessions())
@@ -247,8 +293,11 @@ def main():
     import sys
     if len(sys.argv)==1: setup_notes(interactive=True); return menu()
     p=argparse.ArgumentParser(); p.add_argument('--notas',help='pasta das notas (sobrepõe a configuração)'); p.add_argument('--session',required=True,help='projeto/tema, relativo à pasta de notas'); p.add_argument('--mode',choices=['auto','interactive','step'],default='interactive'); p.add_argument('--rounds',type=int); p.add_argument('--resume',action='store_true'); p.add_argument('--dry-run',action='store_true'); a=p.parse_args()
-    base=setup_notes(a.notas); folder=(base/a.session).resolve()
-    if not folder.is_relative_to(base) or not (folder/'session.json').is_file(): p.error('sessão inválida')
+    session_path = Path(a.session)
+    if session_path.anchor:
+        p.error('--session deve ser um caminho relativo à pasta de notas')
+    base=setup_notes(a.notas); folder=(base/session_path).resolve()
+    if not within_notes(folder) or not (folder/'session.json').is_file(): p.error('sessão inválida')
     s=json.loads((folder/'session.json').read_text(encoding='utf-8'))
     a.rounds=a.rounds if a.rounds is not None else s.get('rounds',2)
     if not 0<=a.rounds<=10: p.error('rounds deve estar entre 0 e 10')
@@ -298,7 +347,11 @@ def execute(folder,a):
                 if cmd=='/sair': save(); return
                 if cmd=='/ajuda': print('/feedback, /decisao [texto], /perguntar codex|claude [texto], /debater, /consolidar, /prompt, /handoff, /finalizar, /sair, Enter'); continue
                 if cmd in ('/consolidar','/prompt','/handoff'):
-                    export_artifacts(folder,s,a.dry_run,{'/consolidar':'conclusion','/prompt':'all','/handoff':'handoff'}[cmd]); continue
+                    try:
+                        export_artifacts(folder,s,a.dry_run,{'/consolidar':'conclusion','/prompt':'all','/handoff':'handoff'}[cmd])
+                    except (ValueError, RuntimeError, OSError) as error:
+                        print('Erro na exportação:', error)
+                    continue
                 if cmd=='/finalizar':
                     if not done: print('Encerrando após consolidação e revisão.')
                     plan[i:]=[['codex','synthesizer'],['claude','reviewer']]; s['finalizing']=True; save(); break
